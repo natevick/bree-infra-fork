@@ -59,6 +59,9 @@ spec:
     metadata: {labels: {app: bree-builder}}
     spec:
       serviceAccountName: bree-builder
+      {{- with (include "bree.placement" . | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       terminationGracePeriodSeconds: 1800
       imagePullSecrets: [{name: {{ $registrySecret }}}]
       securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, fsGroup: 65532}

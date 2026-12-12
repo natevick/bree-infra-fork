@@ -56,5 +56,9 @@ spec:
     configRef: {name: gvisor-default}
   workerImage: {{ .Values.images.worker }}
   template:
+    {{- with .Values.sandboxes.nodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     resources:
       {{- toYaml .Values.sandboxes.workerResources | nindent 6 }}

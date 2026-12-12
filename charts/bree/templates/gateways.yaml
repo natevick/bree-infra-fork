@@ -33,6 +33,9 @@ spec:
       labels: {app: bree-egress}
     spec:
       serviceAccountName: bree-egress
+      {{- with (include "bree.placement" . | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       terminationGracePeriodSeconds: 40
       automountServiceAccountToken: false
       securityContext:
@@ -123,6 +126,9 @@ spec:
       labels: {app: bree-gitgw}
     spec:
       serviceAccountName: bree-gitgw
+      {{- with (include "bree.placement" . | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
       terminationGracePeriodSeconds: 930
       automountServiceAccountToken: false
       securityContext:

@@ -28,6 +28,7 @@ jobs:
           appliance/appliance tools >/dev/null
           .cache/bin/helm lint charts/bree --set signingPublicKey=x
           .cache/bin/helm template bree charts/bree -n bree-system --set signingPublicKey=x >/dev/null
+          if grep -rnE 'googleapis|cloud\.google\.com|gke\.io|amazonaws|azure' charts/; then exit 1; fi
 
   # The appliance from nothing, with every component built from its main branch.
   appliance:

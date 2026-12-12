@@ -23,3 +23,4 @@ This repo is one project of Bree. The rules that apply to every Bree repo are in
 - Every download is pinned in `release.yaml` and checked against a checksum.
 - The tools are plain installs: Docker, kubectl, Go, git, jq, curl, openssl and yq. Nothing here assumes Nix.
 - Never commit what the appliance generates: `.cache/` holds the install's keys.
+- Never commit OpenTofu state, `*.tfvars` or `.terraform/`.

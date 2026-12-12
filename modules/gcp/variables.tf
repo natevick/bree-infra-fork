@@ -119,3 +119,56 @@ variable "build_disk_size_gb" {
   type        = number
   default     = 200
 }
+
+variable "sql_tier" {
+  description = "Machine tier of the Cloud SQL instance."
+  type        = string
+  default     = "db-custom-2-8192"
+}
+
+variable "sql_high_availability" {
+  description = "Run the instance regionally with a standby. Its replication is synchronous, which ADR 0028 requires of production."
+  type        = bool
+  default     = false
+}
+
+variable "sql_disk_size_gb" {
+  description = "Initial disk of the Cloud SQL instance, which grows by itself."
+  type        = number
+  default     = 20
+}
+
+variable "sql_database_version" {
+  description = "PostgreSQL version of the instance. 16 or later: the bootstrap grants use WITH SET."
+  type        = string
+  default     = "POSTGRES_17"
+}
+
+variable "sql_deletion_protection" {
+  description = "Refuse to destroy the instance until this is set to false and applied."
+  type        = bool
+  default     = true
+}
+
+variable "snapshot_bucket_name" {
+  description = "Name of the bucket for Substrate's snapshots, at most 56 characters. Null takes PROJECT-NAME-snapshots."
+  type        = string
+  default     = null
+
+  validation {
+    condition     = var.snapshot_bucket_name == null || length(var.snapshot_bucket_name) <= 56
+    error_message = "snapshot_bucket_name is at most 56 characters, so the asset bucket's name fits Cloud Storage's limit."
+  }
+}
+
+variable "bucket_force_destroy" {
+  description = "Let destroying the module delete snapshots."
+  type        = bool
+  default     = false
+}
+
+variable "create_assets_bucket" {
+  description = "Create NAME-assets, which Substrate's microVM sandboxes read their guest assets from. gVisor needs none."
+  type        = bool
+  default     = false
+}

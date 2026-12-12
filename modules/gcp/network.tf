@@ -46,6 +46,24 @@ resource "google_compute_router_nat" "nodes" {
   }
 }
 
+resource "google_compute_global_address" "private_services" {
+  project       = var.project_id
+  name          = "${var.name}-private-services"
+  purpose       = "VPC_PEERING"
+  address_type  = "INTERNAL"
+  prefix_length = 20
+  network       = google_compute_network.main.id
+}
+
+resource "google_service_networking_connection" "private_services" {
+  network                 = google_compute_network.main.id
+  service                 = "servicenetworking.googleapis.com"
+  reserved_peering_ranges = [google_compute_global_address.private_services.name]
+  deletion_policy         = "ABANDON"
+
+  depends_on = [google_project_service.apis]
+}
+
 resource "google_compute_global_address" "ingress" {
   project = var.project_id
   name    = "${var.name}-ingress"

@@ -21,6 +21,9 @@ cloud.
   platform.
 - `appliance/`: the whole install on one machine: k3s in Docker, Agent
   Substrate, CloudNativePG, a registry, and the chart.
+- `modules/gcp/` and `gke/`: the install on Google Kubernetes Engine, with Cloud SQL,
+  Cloud Storage, Artifact Registry and Workload Identity. Run on GKE at a small,
+  one-zone shape: see [docs/gke.md](docs/gke.md).
 
 ## The appliance
 

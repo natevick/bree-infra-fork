@@ -22,12 +22,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Scripts
-        run: shellcheck appliance/appliance
+        run: shellcheck appliance/appliance gke/gke
       - name: Chart
         run: |
           appliance/appliance tools >/dev/null
           .cache/bin/helm lint charts/bree --set signingPublicKey=x
           .cache/bin/helm template bree charts/bree -n bree-system --set signingPublicKey=x >/dev/null
+          .cache/bin/helm lint charts/bree -f gke/values.yaml --set signingPublicKey=x
+          .cache/bin/helm template bree charts/bree -n bree-system -f gke/values.yaml --set signingPublicKey=x >/dev/null
           if grep -rnE 'googleapis|cloud\.google\.com|gke\.io|amazonaws|azure' charts/; then exit 1; fi
       - name: OpenTofu module
         env:

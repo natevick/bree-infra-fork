@@ -1,0 +1,436 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/.." && pwd)"
+CACHE="$ROOT/.cache"
+MODULE="$ROOT/modules/gcp"
+NS=bree-system
+SANDBOX_NS=bree-sandboxes
+TOFU="${BREE_TOFU:-tofu}"
+
+say() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+trap 'die "line $LINENO: $BASH_COMMAND failed (exit $?)"' ERR
+need() { for c in "$@"; do command -v "$c" >/dev/null || die "$c not found"; done; }
+release() { yq -r "$1" "$ROOT/release.yaml"; }
+
+usage() {
+  cat <<'EOF'
+Bree on GKE (ADR 0029): the install on a cluster the OpenTofu module in modules/gcp builds.
+  gke up               build the platform with OpenTofu, then install Substrate and Bree
+  gke down             remove Bree and Substrate from the cluster; the platform, the database and the install's keys stay
+  gke destroy          destroy the platform with OpenTofu (needs BREE_GKE_CONFIRM_DESTROY=PROJECT/CLUSTER)
+  gke status           what's running, and what the way in answers
+  gke check-metadata   prove on the live cluster that sandboxes and executors can't reach the metadata server
+  gke setup-code       issue the code that makes its first user an admin
+
+BREE_GKE_VARS            OpenTofu variables file for the module (see modules/gcp/terraform.tfvars.example)
+BREE_PUBLIC_URL          https URL people and the CLI use; its host needs an A record to the address `up` prints
+BREE_WEBHOOK_URL         https URL providers deliver webhooks to; may be the same as BREE_PUBLIC_URL
+BREE_WORKERS             how many sandbox workers run; by default as many as the sandbox pool holds
+BREE_GKE_SKIP_TOFU=1     read the module's outputs without applying it (state kept elsewhere, or applied by hand)
+BREE_TOFU_INIT_ARGS      extra arguments for tofu init, such as -backend-config=...
+BREE_TOFU                tofu or terraform
+EOF
+}
+
+render() {
+  sed \
+    -e "s|@SYSTEM_POOL@|$SYSTEM_POOL|g" \
+    -e "s|@SANDBOX_POOL@|$SANDBOX_POOL|g" \
+    -e "s|@INGRESS_ADDRESS_NAME@|$INGRESS_ADDRESS_NAME|g" \
+    -e "s|@REGISTRY_PREFIX@|$REGISTRY_PREFIX|g" \
+    -e "s|@REGISTRY_HOST@|$REGISTRY_HOST|g" \
+    -e "s|@REGISTRY_GSA@|$REGISTRY_GSA|g" \
+    -e "s|@REGISTRY_PUSH_GSA@|$REGISTRY_PUSH_GSA|g" \
+    -e "s|@BREE_DB_GSA@|$BREE_DB_GSA|g" \
+    -e "s|@BREE_DB_USER@|$BREE_DB_USER|g" \
+    -e "s|@SUBSTRATE_DB_USER@|$SUBSTRATE_DB_USER|g" \
+    -e "s|@SQL_CONNECTION@|$SQL_CONNECTION|g" \
+    -e "s|@SQL_IP@|$SQL_IP|g" \
+    -e "s|@PROXY_IMAGE@|$PROXY_IMAGE|g" \
+    -e "s|@DOMAINS@|$DOMAINS|g" \
+    "$1"
+}
+
+kc() { kubectl --kubeconfig "$KUBECONFIG" --context "$CONTEXT" "$@"; }
+out() { jq -er --arg k "$1" '.[$k].value' <<<"$OUTPUTS"; }
+
+SUBSTRATE_VERSION="$(release .substrate.version)"
+SUBSTRATE_IMAGES="$(release .substrate.images)"
+SRC="$CACHE/substrate-$SUBSTRATE_VERSION"
+export PATH="$CACHE/bin:$PATH"
+
+tools() {
+  "$ROOT/appliance/appliance" tools
+  if ! [ -d "$SRC/.git" ]; then
+    say "fetch Substrate $SUBSTRATE_VERSION"
+    mkdir -p "$CACHE"
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$SUBSTRATE_VERSION" https://github.com/agent-substrate/substrate.git "$SRC"
+  fi
+}
+
+platform_apply() {
+  [ -n "${BREE_GKE_VARS:-}" ] || [ -n "${BREE_GKE_SKIP_TOFU:-}" ] || die "set BREE_GKE_VARS to the module's variables file"
+  local project cluster
+  if [ -n "${BREE_GKE_VARS:-}" ]; then
+    project="$(tfvar project_id)"
+    cluster="$(tfvar name)"
+    cluster="${cluster:-bree}"
+    [ -n "$project" ] || die "no project_id in $BREE_GKE_VARS"
+  fi
+  if [ -z "${BREE_GKE_SKIP_TOFU:-}" ]; then
+    say "OpenTofu: platform on Google Cloud"
+    # shellcheck disable=SC2086
+    "$TOFU" -chdir="$MODULE" init -input=false ${BREE_TOFU_INIT_ARGS:-} >/dev/null
+  fi
+  if [ -n "${BREE_GKE_VARS:-}" ]; then
+    check_state "$project" "$cluster"
+  fi
+  if [ -z "${BREE_GKE_SKIP_TOFU:-}" ]; then
+    "$TOFU" -chdir="$MODULE" apply -input=false -auto-approve -var-file="$(realpath "$BREE_GKE_VARS")"
+  fi
+  read_outputs
+}
+
+read_outputs() {
+  OUTPUTS="$("$TOFU" -chdir="$MODULE" output -json)" || die "no outputs: has the module been applied?"
+  PROJECT="$(out project_id)"
+  CLUSTER="$(out cluster_name)"
+  LOCATION="$(out cluster_location)"
+  SYSTEM_POOL="$(out system_pool)"
+  SANDBOX_POOL="$(out sandbox_pool)"
+  INGRESS_ADDRESS="$(out ingress_address)"
+  INGRESS_ADDRESS_NAME="$(out ingress_address_name)"
+  SQL_INSTANCE="$(out sql_instance)"
+  SQL_CONNECTION="$(out sql_connection_name)"
+  SQL_IP="$(out sql_private_ip)"
+  BREE_DB_GSA="$(out bree_database_service_account)"
+  BREE_DB_USER="$(out bree_database_user)"
+  SUBSTRATE_DB_GSA="$(out substrate_database_service_account)"
+  SUBSTRATE_DB_USER="$(out substrate_database_user)"
+  SNAPSHOT_LOCATION="$(out snapshot_location)"
+  TRANSFER_GSA_NAME="$(out snapshot_transfer_service_account_name)"
+  REGISTRY_HOST="$(out registry_host)"
+  REGISTRY_PREFIX="$(out registry_prefix)"
+  REGISTRY_GSA="$(out registry_token_service_account)"
+  REGISTRY_PUSH_GSA="$(out registry_push_service_account)"
+  PROXY_IMAGE=""
+  if [ -f "$SRC/manifests/ate-install/cloudsql/proxy-sidecar-patch.yaml" ]; then
+    PROXY_IMAGE="$(yq -r '.spec.template.spec.initContainers[0].image' "$SRC/manifests/ate-install/cloudsql/proxy-sidecar-patch.yaml")"
+  fi
+  PUBLIC_URL="${BREE_PUBLIC_URL:-}"
+  WEBHOOK_URL="${BREE_WEBHOOK_URL:-$PUBLIC_URL}"
+  local public hooks
+  public="$(host_of "$PUBLIC_URL")"
+  hooks="$(host_of "$WEBHOOK_URL")"
+  DOMAINS="[$public"
+  [ "$hooks" = "$public" ] || DOMAINS="$DOMAINS, $hooks"
+  DOMAINS="$DOMAINS]"
+}
+
+host_of() {
+  local h="$1"
+  h="${h#*://}" && h="${h%%/*}" && h="${h%%:*}"
+  printf '%s' "$h"
+}
+
+cluster_access() {
+  mkdir -p "$CACHE/gke"
+  export KUBECONFIG="$CACHE/gke/kubeconfig"
+  say "credentials for $CLUSTER (kept in $KUBECONFIG)"
+  gcloud container clusters get-credentials "$CLUSTER" --location "$LOCATION" --project "$PROJECT" --dns-endpoint >/dev/null
+  CONTEXT="gke_${PROJECT}_${LOCATION}_${CLUSTER}"
+  kc get namespace kube-system >/dev/null
+}
+
+namespaces() {
+  kc create namespace "$NS" --dry-run=client -o yaml | kc apply -f - >/dev/null
+  kc label namespace "$NS" ate.dev/api-access=true --overwrite >/dev/null
+}
+
+sql_bootstrap() {
+  local sum
+  sum="$({ cat "$HERE/platform/sql-bootstrap.sql"; printf '%s %s %s' "$BREE_DB_USER" "$SUBSTRATE_DB_USER" "$SQL_INSTANCE"; } | sha256sum | cut -d' ' -f1)"
+  if [ "$(kc -n "$NS" get configmap bree-sql-bootstrapped -o jsonpath='{.data.sha}' 2>/dev/null || true)" = "$sum" ]; then
+    say "database roles already set up"
+    return
+  fi
+  say "database roles (one time; sets and then rotates the postgres password, which nothing deployed uses)"
+  local password
+  password="$(openssl rand -hex 24)"
+  gcloud sql users set-password postgres --instance "$SQL_INSTANCE" --project "$PROJECT" --password "$password" >/dev/null
+  printf '%s' "$password" | kc -n "$NS" create secret generic bree-sql-bootstrap --from-file=password=/dev/stdin \
+    --dry-run=client -o yaml | kc apply -f - >/dev/null
+  kc -n "$NS" create configmap bree-sql-bootstrap --from-file="$HERE/platform/sql-bootstrap.sql" \
+    --dry-run=client -o yaml | kc apply -f - >/dev/null
+  kc -n "$NS" delete job bree-sql-bootstrap --ignore-not-found >/dev/null
+  render "$HERE/platform/sql-bootstrap.yaml" | kc apply -f - >/dev/null
+  if ! kc -n "$NS" wait --for=condition=complete job/bree-sql-bootstrap --timeout=300s >/dev/null 2>&1; then
+    kc -n "$NS" logs job/bree-sql-bootstrap --tail=30 >&2 || true
+    die "the database roles' setup failed; the postgres password is still the temporary one"
+  fi
+  kc -n "$NS" delete secret bree-sql-bootstrap >/dev/null
+  gcloud sql users set-password postgres --instance "$SQL_INSTANCE" --project "$PROJECT" --password "$(openssl rand -hex 24)" >/dev/null
+  kc -n "$NS" create configmap bree-sql-bootstrapped --from-literal=sha="$sum" --dry-run=client -o yaml | kc apply -f - >/dev/null
+}
+
+substrate() {
+  say "Substrate $SUBSTRATE_VERSION from $SUBSTRATE_IMAGES"
+  local core="system:serviceaccount:$NS:bree-core"
+  mkdir -p "$CACHE/docker-anon"
+  (cd "$SRC" && DOCKER_CONFIG="$CACHE/docker-anon" ATE_INSTALL_KIND='' ate-setup deploy ate-system \
+    --no-dev-env --kubeconfig "$KUBECONFIG" --context "$CONTEXT" \
+    --image-repo "$SUBSTRATE_IMAGES" --image-tag "$SUBSTRATE_VERSION" \
+    --sandbox-classes gvisor --rollout-timeout 10m --cordon-system-infra-components \
+    --gcp-project-id "$PROJECT" --gcp-cluster-name "$CLUSTER" --gcp-cluster-location "$LOCATION" --snapshot-location "$SNAPSHOT_LOCATION" --snapshot-transfer-gsa-name "$TRANSFER_GSA_NAME" \
+    --ateapi-postgres-cloudsql-instance "$SQL_CONNECTION" --ateapi-postgres-cloudsql-gsa "$SUBSTRATE_DB_GSA" \
+    --credential-provider="{\"name\":\"bree.bot\",\"address\":\"bree-egress.$NS.svc:50051\"}" \
+    --ingress-allowed-spiffe-ids="spiffe://cluster.local/ns/ate-system/sa/atenet-client,spiffe://cluster.local/ns/$NS/sa/bree-core" \
+    --ateapi-authz-bootstrap-owners="system:serviceaccount:ate-system:ate-client,$core") \
+    > "$CACHE/substrate-install.log" 2>&1 || { tail -20 "$CACHE/substrate-install.log"; die "Substrate's install failed; see $CACHE/substrate-install.log"; }
+
+  local envoy patched
+  envoy="$(kc -n ate-system get configmap atenet-egress -o jsonpath='{.data.envoy\.yaml}')"
+  if ! grep -q "max_session_keys: 0" <<<"$envoy"; then
+    patched="$(sed -E 's/^( *)("@type": type\.googleapis\.com\/envoy\.extensions\.transport_sockets\.tls\.v3\.UpstreamTlsContext)$/\1\2\n\1max_session_keys: 0/' <<<"$envoy")"
+    kc -n ate-system get configmap atenet-egress -o json | jq --arg v "$patched" '.data["envoy.yaml"] = $v' | kc apply -f - >/dev/null 2>&1
+    kc -n ate-system rollout restart deployment/atenet-egress >/dev/null
+    kc -n ate-system rollout status deployment/atenet-egress --timeout=300s >/dev/null
+  fi
+}
+
+secrets() {
+  say "install secrets"
+  local dir="$CACHE/secrets-$CLUSTER"
+  mkdir -p "$dir" && chmod 0700 "$dir"
+  secret() { kc -n "$NS" get secret "$1" >/dev/null 2>&1; }
+  secret bree-web || kc -n "$NS" create secret generic bree-web \
+    --from-literal=SECRET_KEY_BASE="$(openssl rand -base64 64 | tr -d '\n')" \
+    --from-literal=RELEASE_COOKIE="$(openssl rand -hex 32)" >/dev/null
+  secret bree-install-key || kc -n "$NS" create secret generic bree-install-key \
+    --from-literal=key="$(openssl rand -base64 32 | tr -d '\n')" >/dev/null
+  if ! secret bree-signing-key; then
+    (umask 077 && openssl genpkey -algorithm ed25519 -out "$dir/signing.pem")
+    kc -n "$NS" create secret generic bree-signing-key --from-file=key.pem="$dir/signing.pem" >/dev/null
+    rm -f "$dir/signing.pem"
+  fi
+  if ! secret bree-dist-tls; then
+    (umask 077 &&
+      openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 \
+        -subj "/CN=bree core nodes CA" -keyout "$dir/ca.key" -out "$dir/ca.pem" 2>/dev/null &&
+      openssl req -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+        -subj "/CN=bree core node" -keyout "$dir/node.key" -out "$dir/node.csr" 2>/dev/null &&
+      openssl x509 -req -in "$dir/node.csr" -CA "$dir/ca.pem" -CAkey "$dir/ca.key" -CAcreateserial -days 3650 \
+        -extfile <(printf 'extendedKeyUsage=serverAuth,clientAuth\n') -out "$dir/node.pem" 2>/dev/null)
+    kc -n "$NS" create secret generic bree-dist-tls \
+      --from-file=ca.pem="$dir/ca.pem" --from-file=node.pem="$dir/node.pem" --from-file=node.key="$dir/node.key" >/dev/null
+    rm -f "$dir/ca.key" "$dir/ca.pem" "$dir/node.csr" "$dir/node.key" "$dir/node.pem" "$dir/ca.srl"
+  fi
+  local user="${BREE_DB_USER//@/%40}"
+  kc -n "$NS" create secret generic bree-database --from-literal=DATABASE_URL="ecto://$user@127.0.0.1:5432/bree" \
+    --dry-run=client -o yaml | kc apply -f - >/dev/null
+  kc -n "$NS" get secret bree-signing-key -o jsonpath='{.data.key\.pem}' | base64 -d |
+    openssl pkey -pubout > "$dir/signing.pub.pem"
+}
+
+registry_token() {
+  say "registry token for the builder"
+  kc -n "$NS" get secret bree-registry >/dev/null 2>&1 ||
+    kc -n "$NS" create secret generic bree-registry --type=kubernetes.io/dockerconfigjson \
+      --from-literal=.dockerconfigjson='{"auths":{}}' >/dev/null
+  render "$HERE/platform/registry-token.yaml" | kc apply -f - >/dev/null
+  kc -n "$NS" delete job bree-registry-token-first --ignore-not-found >/dev/null
+  kc -n "$NS" create job bree-registry-token-first --from=cronjob/bree-registry-token >/dev/null
+  if ! kc -n "$NS" wait --for=condition=complete job/bree-registry-token-first --timeout=180s >/dev/null 2>&1; then
+    kc -n "$NS" logs job/bree-registry-token-first --tail=20 >&2 || true
+    die "the registry token job failed"
+  fi
+  kc -n "$NS" delete job bree-registry-token-first >/dev/null
+}
+
+workers() {
+  if [ -n "${BREE_WORKERS:-}" ]; then
+    WORKERS="$BREE_WORKERS"
+    return
+  fi
+  WORKERS="$(kc get nodes -l "cloud.google.com/gke-nodepool=$SANDBOX_POOL" -o json | jq '
+    [.items[].status.allocatable
+     | {cpu: (if (.cpu | endswith("m")) then ((.cpu | rtrimstr("m") | tonumber) / 1000) else (.cpu | tonumber) end),
+        gib: ((.memory | rtrimstr("Ki") | tonumber) / 1048576)}
+     | [(((.cpu - 1) * 2 / 3) | floor), (((.gib - 2) / 4) | floor)] | min]
+    | add // 1 | if . < 1 then 1 else . end')"
+}
+
+bree() {
+  local values="$CACHE/gke/values.yaml" image ref
+  render "$HERE/values.yaml" > "$values"
+  local image_values=()
+  for image in core egress builder executor sandbox agent; do
+    ref="$(release ".bree.images.$image")"
+    [[ "$ref" == *@sha256:* ]] || die "release.yaml pins $image by tag, not digest"
+    image_values+=(--set "images.$image=$ref")
+  done
+  workers
+  say "install Bree, with $WORKERS sandbox workers"
+  helm upgrade --install bree "$ROOT/charts/bree" --kubeconfig "$KUBECONFIG" --kube-context "$CONTEXT" -n "$NS" --wait --timeout 20m \
+    -f "$values" \
+    --set "publicUrl=$PUBLIC_URL" --set "webhookUrl=$WEBHOOK_URL" \
+    --set "images.worker=$SUBSTRATE_IMAGES/ateworker-gvisor:$SUBSTRATE_VERSION" \
+    --set-file "signingPublicKey=$CACHE/secrets-$CLUSTER/signing.pub.pem" \
+    --set "sandboxes.workers=$WORKERS" \
+    "${image_values[@]}" >/dev/null
+  kc -n "$NS" rollout status deployment/bree-core --timeout=300s >/dev/null
+}
+
+up() {
+  need gcloud kubectl git jq yq curl openssl sed
+  [[ "${BREE_PUBLIC_URL:-}" == https://* ]] || die "set BREE_PUBLIC_URL to the https URL Bree will be served at"
+  [[ "${BREE_WEBHOOK_URL:-https://}" == https://* ]] || die "BREE_WEBHOOK_URL is an https URL"
+  need "$TOFU"
+  tools
+  need helm
+  platform_apply
+  cluster_access
+  namespaces
+  sql_bootstrap
+  substrate
+  render "$HERE/platform/metadata-egress.yaml" | kc apply -f - >/dev/null
+  secrets
+  registry_token
+  render "$HERE/platform/ingress.yaml" | kc apply -f - >/dev/null
+  bree
+  render "$HERE/platform/metadata-egress-sandboxes.yaml" | kc apply -f - >/dev/null
+  status
+  say "point $DOMAINS at $INGRESS_ADDRESS; the certificate is issued once DNS answers, then check-metadata"
+}
+
+down() {
+  need gcloud kubectl
+  tools
+  need helm
+  read_outputs
+  cluster_access
+  say "remove Bree and Substrate (the install key, the database and the platform stay)"
+  helm uninstall bree --kubeconfig "$KUBECONFIG" --kube-context "$CONTEXT" -n "$NS" --wait >/dev/null 2>&1 || true
+  kc -n "$NS" delete pod,secret -l app=bree-executor --ignore-not-found --wait >/dev/null
+  kc -n "$NS" delete pvc -l app=bree-executor-cache --ignore-not-found --wait >/dev/null
+  kc delete namespace "$SANDBOX_NS" --ignore-not-found --wait >/dev/null
+  (cd "$SRC" && ate-setup delete ate-system --no-dev-env --kubeconfig "$KUBECONFIG" --context "$CONTEXT") > "$CACHE/substrate-delete.log" 2>&1 ||
+    { tail -20 "$CACHE/substrate-delete.log"; die "Substrate's removal failed; see $CACHE/substrate-delete.log"; }
+  render "$HERE/platform/registry-token.yaml" | kc delete --ignore-not-found -f - >/dev/null
+  render "$HERE/platform/ingress.yaml" | kc delete --ignore-not-found -f - >/dev/null
+  say "kept: secrets in $NS (bree-install-key wraps every organization's data keys), Cloud SQL, buckets, registry, cluster"
+}
+
+tfvar() { sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]*)\".*/\1/p" "$BREE_GKE_VARS" | tail -1; }
+
+check_state() {
+  local project="$1" cluster="$2" state
+  state="$("$TOFU" -chdir="$MODULE" state pull)" || die "could not read the OpenTofu state"
+  [ -n "$state" ] || return 0
+  if ! jq -e --arg project "$project" --arg cluster "$cluster" '
+    def managed:
+      .resources[]?
+      | select(.mode == "managed") as $r
+      | .instances[]?
+      | .attributes as $a
+      | {$r, $a};
+    def cluster_value:
+      . as {$r, $a}
+      | if ($r.type == "google_container_cluster" and $r.name == "main") or
+         ($r.type == "google_compute_network" and $r.name == "main") then $a.name
+      else empty end;
+    ([.outputs.project_id.value // empty] + [managed | .a.project // empty] | map(select(. != "")) | unique) as $projects |
+    ([.outputs.cluster_name.value // empty] + [managed | cluster_value] | unique) as $clusters |
+    ($projects | all(. == $project)) and ($clusters | all(. == $cluster))
+  ' >/dev/null <<<"$state"; then
+    die "the OpenTofu state does not belong to $project/$cluster"
+  fi
+}
+
+destroy() {
+  need "$TOFU"
+  [ -n "${BREE_GKE_VARS:-}" ] || die "set BREE_GKE_VARS to the module's variables file"
+  local project cluster
+  project="$(tfvar project_id)"
+  cluster="$(tfvar name)"
+  cluster="${cluster:-bree}"
+  [ -n "$project" ] || die "no project_id in $BREE_GKE_VARS"
+  [ "${BREE_GKE_CONFIRM_DESTROY:-}" = "$project/$cluster" ] || die "set BREE_GKE_CONFIRM_DESTROY=$project/$cluster to destroy the platform, its database and its snapshots"
+  check_state "$project" "$cluster"
+  "$TOFU" -chdir="$MODULE" destroy -input=false -auto-approve -var-file="$(realpath "$BREE_GKE_VARS")"
+}
+
+status() {
+  kc get pods -n "$NS"
+  kc get workerpools -n "$SANDBOX_NS" 2>/dev/null || true
+  kc get managedcertificate -n "$NS" 2>/dev/null || true
+  kc get ingress -n "$NS" 2>/dev/null || true
+  [ -z "$PUBLIC_URL" ] || curl -fsS -o /dev/null -w "readyz: %{http_code}\n" "${PUBLIC_URL%/}/readyz" || true
+}
+
+probe_pod() {
+  local name="$1" namespace="$2" labels="$3" overrides='{"spec":{"terminationGracePeriodSeconds":0}}'
+  [ "$namespace" != "$SANDBOX_NS" ] ||
+    overrides='{"spec":{"terminationGracePeriodSeconds":0,"tolerations":[{"key":"ate.dev/sandboxClass","operator":"Exists"}]}}'
+  kc -n "$namespace" delete pod "$name" --ignore-not-found --wait >/dev/null
+  kc -n "$namespace" run "$name" --image="$CURL_IMAGE" --restart=Never --labels="$labels" \
+    --overrides="$overrides" --command -- sleep 600 >/dev/null
+  kc -n "$namespace" wait --for=condition=Ready "pod/$name" --timeout=180s >/dev/null ||
+    die "probe pod $namespace/$name never became ready, so its result would prove nothing"
+}
+
+probe_code() {
+  local namespace="$1" name="$2"
+  shift 2
+  kc -n "$namespace" exec "$name" -- curl -s -o /dev/null -m 6 -w '%{http_code}' "$@" 2>/dev/null || true
+}
+
+probe_cleanup() {
+  local probe
+  for probe in "control:$NS" "executor:$NS" "sandbox:$SANDBOX_NS"; do
+    kc -n "${probe#*:}" delete pod "metadata-probe-${probe%%:*}" --ignore-not-found --wait=false >/dev/null 2>&1 || true
+  done
+}
+
+check_metadata() {
+  need kubectl yq
+  read_outputs
+  cluster_access
+  CURL_IMAGE="$(yq -r 'select(.kind == "CronJob") | .spec.jobTemplate.spec.template.spec.containers[0].image' "$HERE/platform/registry-token.yaml")"
+  local failed=0 name code reach
+  local ns probe
+  for ns in bree-system ate-system "$SANDBOX_NS"; do
+    kc -n "$ns" get networkpolicy no-link-local-egress >/dev/null 2>&1 || { echo "FAIL  no-link-local-egress is missing in $ns"; failed=1; }
+  done
+  trap probe_cleanup EXIT
+  probe_pod metadata-probe-control "$NS" app=metadata-probe
+  probe_pod metadata-probe-executor "$NS" bree.dev/cache=probe
+  probe_pod metadata-probe-sandbox "$SANDBOX_NS" app=metadata-probe
+  for probe in "control:$NS" "executor:$NS" "sandbox:$SANDBOX_NS"; do
+    name="metadata-probe-${probe%%:*}"
+    reach="$(probe_code "${probe#*:}" "$name" http://connectivitycheck.gstatic.com/generate_204)"
+    code="$(probe_code "${probe#*:}" "$name" -H 'Metadata-Flavor: Google' http://169.254.169.254/computeMetadata/v1/instance/id)"
+    printf '%-9s public egress %s, metadata server %s\n' "${probe%%:*}" "$reach" "$code"
+    [ "$reach" = 204 ] || { echo "FAIL  ${probe%%:*} can't reach the internet, so a refusal of the metadata server proves nothing"; failed=1; }
+    if [ "${probe%%:*}" = control ]; then
+      [ "$code" = 200 ] || { echo "FAIL  the control pod can't read the metadata server: the probe can't succeed"; failed=1; }
+    else
+      [ "$code" != 200 ] || { echo "FAIL  ${probe%%:*} reached the metadata server"; failed=1; }
+    fi
+  done
+  [ "$failed" = 0 ] || die "the metadata server is reachable where it must not be, or the probe didn't run"
+  say "executors and sandboxes are refused the metadata server; the control pod reads it"
+}
+
+case "${1:-}" in
+  up) up ;;
+  down) down ;;
+  destroy) destroy ;;
+  status) need kubectl; read_outputs; cluster_access; status ;;
+  check-metadata) check_metadata ;;
+  setup-code) need kubectl; read_outputs; cluster_access; kc -n "$NS" exec deploy/bree-core -c core -- /app/bin/bree eval Bree.Release.setup_code ;;
+  *) usage; exit 2 ;;
+esac

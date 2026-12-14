@@ -95,6 +95,7 @@ platform_apply() {
 }
 
 read_outputs() {
+  need "$TOFU"
   OUTPUTS="$("$TOFU" -chdir="$MODULE" output -json)" || die "no outputs: has the module been applied?"
   PROJECT="$(out project_id)"
   CLUSTER="$(out cluster_name)"
